@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xtori"
+version = "0.1.0"
+description = "Propagative and invariant tori of Xsuite lines"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "xtrack", "xobjects"]
+
+[project.optional-dependencies]
+gpu = ["cupy"]
+
+[tool.setuptools]
+packages = ["xtori"]
