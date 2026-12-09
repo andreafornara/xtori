@@ -20,7 +20,11 @@ p = xtori.propagative(line, J=J, start='ip1', end='ip5') # element names, indice
 t = xtori.invariant(line, J=J, at='ip1')
 t = xtori.invariant(line, points=[[1e-4, 0, 2e-4, 0]], at='ip1')   # tori through physical (x, px, y, py)
 
-t.c          # c[torus, plane, B + m_x, B + m_y]: spectrum of x - i px and y - i py (normalized coordinates)
+t.cx, t.cy   # c_m^(x), c_m^(y): spectra of x - i px and y - i py (normalized), harmonic m at [torus, B_x + m_x, B_y + m_y]
+t.mx, t.my   # the harmonic numbers m_x, m_y along those axes
+t.cm(1, 0)   # c_m = (c_m^(x), c_m^(y)) of one harmonic, for every torus
+px, py = t.power()   # |c_m^(x)|^2, |c_m^(y)|^2 over the linear power: the 2D spectra of the tori studies
+plt.pcolormesh(t.mx, t.my, np.log10(px[k]).T)          # torus k, m_x horizontal, m_y vertical
 t.Q, t.converged, t.J
 t.physical(theta_x, theta_y)        # (x, px, y, py) [m, rad] on the tori
 xtori.resonances(t)                 # resonance lines that cross the footprint and their power on every torus
@@ -29,6 +33,7 @@ xtori.resonances(t)                 # resonance lines that cross the footprint a
 ## Conventions
 
 - **Normalized coordinates:** physical = closed orbit + √ε · W · (x, px, y, py), where ε is the geometric emittance from `nemitt` (default 2.5 µm; `nemitt=None` for unit coordinates). W is exactly symplectic, comes from the one-turn matrix at the closed orbit, and has the Courant-Snyder phase.
+- **Spectrum:** T(θ) = (x − i px, y − i py) = Σ_m c_m e^{i m·θ}, c_m = (c_m^(x), c_m^(y)).
 - **Circles:** on a circle, x − i px = √(2Jx) e^{iθx} (same in y).
 - **Actions and tunes:** these are properties of the torus, so they do not depend on W.
 - **Propagative tori:**

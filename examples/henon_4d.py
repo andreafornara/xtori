@@ -30,9 +30,8 @@ for tori, name in ((prop, 'propagative (one turn)'), (inv, f'invariant, Q = {inv
     ax[0].plot(x, px, label=name)
 ax[0].set(aspect='equal', xlabel='x', ylabel='px', title='tori at theta_y = 0')
 ax[0].legend(fontsize=8)
-B = prop.band[0]
 for tori, name in ((prop, 'propagative'), (inv, 'invariant')):
-    ax[1].semilogy(np.arange(-B, B+1), np.abs(tori.c[0, 0, :, B]), 'o-', ms=3, label=name)
+    ax[1].semilogy(tori.mx, np.abs(tori.cx[0, :, tori.band[1]]), 'o-', ms=3, label=name)   # c_m^(x), m_y = 0
 ax[1].set(xlabel='m_x (m_y = 0)', ylabel='|c| of x - i px', title='spectra')
 ax[1].legend()
 fig.savefig('henon_4d.png', dpi=130)

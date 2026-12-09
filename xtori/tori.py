@@ -1,8 +1,14 @@
 """The two results of xtori: PropagativeTori and InvariantTori. Both hold, for every torus on its own,
 
-    c[torus, plane, B_x + m_x, B_y + m_y]    Fourier coefficients of z_x = x - i px and z_y = y - i py in the
-                                             normalized coordinates where the tori are:
-                                             z(theta) = sum_m c[m] e^{i m.theta},  |m_a| <= B_a = band[a]
+    T(theta) = (x - i px, y - i py) = sum_m c_m e^{i m.theta},  c_m = (c_m^(x), c_m^(y)),  |m_a| <= B_a = band[a]
+    in the normalized coordinates where the tori are, with
+
+    cx, cy (tori, 2Bx+1, 2By+1)              the matrices c_m^(x), c_m^(y): harmonic m at [:, Bx + m_x, By + m_y]
+    mx, my                                   the harmonic numbers along those two axes (-B..B)
+    cm(m_x, m_y) (tori, 2)                   the vector c_m of one harmonic
+    power()                                  |c_m^(x)|^2, |c_m^(y)|^2 over the linear power (the 2D spectra plotted
+                                             in the tori studies)
+    c (tori, 2, 2Bx+1, 2By+1)                cx and cy stacked (the stored array)
     J (tori, 2)                              actions [sigma^2 / 2: r = sqrt(2 J) is the amplitude in sigmas]
     co, W, scale                             physical = co + scale W (x, px, y, py)
 
@@ -26,6 +32,41 @@ class Tori:
 
     def __repr__(self):
         return f'{type(self).__name__}: {len(self)} tori, band {tuple(int(b) for b in self.band)}'
+
+    @property
+    def cx(self):
+        """c_m^(x), the spectrum of x - i px: (tori, 2Bx+1, 2By+1), harmonic m at [:, Bx + m_x, By + m_y]."""
+        return self.c[:, 0]
+
+    @property
+    def cy(self):
+        """c_m^(y), the spectrum of y - i py: (tori, 2Bx+1, 2By+1), harmonic m at [:, Bx + m_x, By + m_y]."""
+        return self.c[:, 1]
+
+    @property
+    def mx(self):
+        """m_x along the second axis of cx, cy."""
+        return np.arange(-self.band[0], self.band[0]+1)
+
+    @property
+    def my(self):
+        """m_y along the third axis of cx, cy."""
+        return np.arange(-self.band[1], self.band[1]+1)
+
+    def cm(self, m_x, m_y):
+        """c_m = (c_m^(x), c_m^(y)) of the harmonic m = (m_x, m_y): (tori, 2); zero outside the band."""
+        Bx, By = self.band
+        if abs(m_x) > Bx or abs(m_y) > By:
+            return np.zeros((len(self), 2), complex)
+        return self.c[:, :, Bx+m_x, By+m_y]
+
+    def power(self):
+        """The 2D spectra of the tori studies (spectra_2d.html): |c_m^(x)|^2 and |c_m^(y)|^2 over the linear power
+        sum |c_m|^2 of both planes for |m_x|, |m_y| <= 1. Two arrays (tori, 2Bx+1, 2By+1), axes mx, my."""
+        Bx, By = self.band
+        linear = np.sum(np.abs(self.c[:, :, Bx-1:Bx+2, By-1:By+2])**2, axis=(1, 2, 3))
+        p = np.abs(self.c)**2/linear[:, None, None, None]
+        return p[:, 0], p[:, 1]
 
     def normalized(self, theta_x, theta_y=0.):
         """(x, px, y, py) normalized, each of the shape (tori,) + broadcast(theta_x, theta_y)."""

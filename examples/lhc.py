@@ -22,11 +22,11 @@ inv = xtori.invariant(line, J=J, at='ip1', n_frequencies=41, um_limit=.5, contex
 
 # %% Plot: the largest nonlinear harmonic of x - i px relative to the linear one, against the amplitude
 def nonlinear(tori):
-    B = tori.band
-    c = np.abs(tori.c[:, 0])
-    linear = c[:, B[0]+1, B[1]].copy()
-    c[:, B[0]+1, B[1]] = 0
-    return c.max(axis=(1, 2))/linear
+    Bx, By = tori.band
+    cx = np.abs(tori.cx)                    # |c_m^(x)|
+    linear = np.abs(tori.cm(1, 0)[:, 0])    # |c_(1,0)^(x)|
+    cx[:, Bx+1, By] = 0
+    return cx.max(axis=(1, 2))/linear
 
 fig, ax = plt.subplots(figsize=(6, 4.5), layout='constrained')
 for tori, name in ((ip1_ip5, 'propagative IP1 -> IP5'), (turn, 'propagative, one turn'), (inv, 'invariant')):
