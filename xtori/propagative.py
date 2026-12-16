@@ -38,7 +38,8 @@ def circles(J, phase, Nx, Ny, xp):
 
 def propagative(line, J=None, points=None, start=None, end=None, n_frequencies=31, context=None, nemitt=2.5e-6,
                 log=print):
-    """The propagative tori of an xt.Line (see the top of this file).
+    """The propagative tori of an xt.Line, or of its map (maps.build_map: start, end, context and nemitt are then set
+    there), see the top of this file.
 
     J: (tori, 2) actions [sigma^2/2] of the circles at start; or points: (tori, 4) or (tori, 2) physical
     (x, px, y, py) at start, the circles through them (their phase at theta = 0).
@@ -47,7 +48,7 @@ def propagative(line, J=None, points=None, start=None, end=None, n_frequencies=3
     context: an Xsuite context (None: CPU). nemitt: normalized emittance [m] of the sigmas (None: scale 1)."""
     assert (J is None) != (points is None), 'give J or points'
     assert n_frequencies % 2 == 1, 'n_frequencies must be odd'
-    the_map = maps.load(line, start, end, context, nemitt, log)
+    the_map = maps.as_map(line, start, end, context, nemitt, log)
     xp, info = the_map.xp, the_map.info
     solve.use(xp)
     clock = time.perf_counter()

@@ -7,7 +7,7 @@ W is exactly symplectic and turns the one-turn matrix into one rotation per plan
 symplectic to round-off). Then r = sqrt(2J) is the amplitude in beam sigmas. nemitt=None: scale 1 (unit coordinates).
 The longitudinal plane is frozen (delta = 0): the maps are 4D.
 
-    m = load(line, start, end, context, nemitt)
+    m = build_map(line, start, end, context, nemitt)    # once; then xtori.invariant(m, ...), xtori.propagative(m, ...)
     m.one_turn(x, px, y, py)   one turn from `start`, normalized at start -> normalized at start
     m.passage(x, px, y, py)    start -> end, normalized at start -> normalized at end (end None: one full turn)
     m.jacobian(x, px, y, py)   the derivative of one_turn, central differences
@@ -26,6 +26,14 @@ END = '_xtori_end'              # the marker put at the end of a passage
 CPU = None                      # the default context
 KERNELS = {}                    # compiled tracking kernels: (id(context), element classes) -> (context, kernels)
 OMEGA = np.kron(np.eye(2), [[0., 1.], [-1., 0.]])
+
+
+class Map(SimpleNamespace):
+    """The maps of a line and its tracker (build_map)."""
+
+    def __repr__(self):
+        end = 'one turn' if self.info['end'] == self.info['start'] else self.info['end']
+        return f"Map: {self.info['start']} -> {end}, Q = {self.tunes}"
 
 
 # ------------------------------ linear algebra ----------------------------------------------------------------------
@@ -98,7 +106,16 @@ def element_index(line, where):
     return int(np.searchsorted(s, float(where)-1e-9)) % len(line.element_names)
 
 
-def load(line, start=None, end=None, context=None, nemitt=2.5e-6, log=print):
+def as_map(line, start, end, context, nemitt, log):
+    """`line` itself if it is a Map already (its place, context and emittance are those of build_map), or the map of the
+    xt.Line."""
+    if not isinstance(line, Map):
+        return build_map(line, start, end, context, nemitt, log)
+    assert start is None and end is None and context is None, 'the place and the context are set in build_map'
+    return line
+
+
+def build_map(line, start=None, end=None, context=None, nemitt=2.5e-6, log=print):
     """The maps of the xt.Line `line` (a copy: the line itself is not changed) on the Xsuite `context` (None: CPU),
     in beam sigmas of the normalized emittance nemitt [m] (None: scale 1). start, end: element names, indices or
     positions s [m]; the tori are at the entrance of these elements. end None: one full turn from start."""
@@ -245,8 +262,8 @@ def load(line, start=None, end=None, context=None, nemitt=2.5e-6, log=print):
 
     info = dict(start=first, end=last or first, nemitt=nemitt, scale=scale, co_start=co.tolist(), W_start=W.tolist(),
                 co_end=np.asarray(co_end).tolist(), W_end=np.asarray(W_end).tolist())
-    return SimpleNamespace(one_turn=as_function(mapping), passage=as_function(passage), jacobian=jacobian,
-                           tunes=tunes, mu=mu, noise=noise, xp=xp, info=info)
+    return Map(one_turn=as_function(mapping), passage=as_function(passage), jacobian=jacobian,
+               tunes=tunes, mu=mu, noise=noise, xp=xp, info=info)
 
 
 def to_host(a):

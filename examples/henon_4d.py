@@ -18,7 +18,7 @@ line.particle_ref = xt.Particles(p0c=450e9)
 
 # %% Propagative: the circle at these actions after one turn (immediate). Invariant: the torus at these actions
 prop = xtori.propagative(line, J=J, n_frequencies=41, nemitt=None, context=CONTEXT)
-inv = xtori.invariant(line, J=J, n_frequencies=41, nemitt=None, um_limit=1e-6, context=CONTEXT)
+inv = xtori.invariant(line, J=J, n_frequencies=41, nemitt=None, tolerance=1e-12, context=CONTEXT)
 
 # %% Plot: the tori in (x, px) at theta_y = 0, and the spectra of x - i px along m_x (m_y = 0)
 theta = np.linspace(0, 2*np.pi, 400)

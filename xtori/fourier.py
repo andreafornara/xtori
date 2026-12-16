@@ -12,6 +12,8 @@ harmonic m = (mx, my) by a number, and an inverse FFT.
     coefficients(K)       harmonics of x - i px and y - i py
     action(K)             actions Jx, Jy
     spectra(K, band)      the coefficients as a numpy array (tori, 2, 2 band_x + 1, 2 band_y + 1)
+    on_grid(c, Nx, Ny)    the tori of these spectra (the inverse of spectra)
+    band_of, resize       the band of spectra, and the spectra on another band
 """
 import numpy
 np = numpy                                  # numpy, or cupy after solve.use
@@ -112,3 +114,28 @@ def spectra(K, band):
     c[:, 1, band[0]-bx:band[0]+bx+1, band[1]-by:band[1]+by+1] = cy[:, rows, columns]
     return c
 
+
+def on_grid(c, Nx, Ny):
+    """The tori K (tori, 4, Nx, Ny) of the spectra c, a numpy array (tori, 2, 2 Bx + 1, 2 By + 1) or a list of
+    (2, 2 Bx + 1, 2 By + 1), each with its own band: the inverse of spectra."""
+    bins = numpy.zeros((len(c), 2, Nx, Ny), complex)
+    for k in range(len(c)):
+        Bx, By = band_of(c[k])
+        mx, my = numpy.arange(-Bx, Bx+1), numpy.arange(-By, By+1)
+        bins[k][:, (mx % Nx)[:, None], my % Ny] = c[k]
+    z = np.fft.ifft2(np.asarray(bins))*Nx*Ny
+    return np.stack([z[:, 0].real, -z[:, 0].imag, z[:, 1].real, -z[:, 1].imag], axis=1)
+
+
+def band_of(c):
+    """The band (Bx, By) of spectra c (..., 2 Bx + 1, 2 By + 1)."""
+    return (c.shape[-2]-1)//2, (c.shape[-1]-1)//2
+
+
+def resize(c, Bx, By):
+    """The spectra c (..., 2 bx + 1, 2 by + 1) on the band (Bx, By): the harmonics beyond it cut, the missing ones 0."""
+    bx, by = band_of(c)
+    kx, ky = min(bx, Bx), min(by, By)
+    out = numpy.zeros(c.shape[:-2]+(2*Bx+1, 2*By+1), complex)
+    out[..., Bx-kx:Bx+kx+1, By-ky:By+ky+1] = c[..., bx-kx:bx+kx+1, by-ky:by+ky+1]
+    return out

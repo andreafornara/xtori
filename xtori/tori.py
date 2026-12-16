@@ -15,7 +15,9 @@
 and evaluate the tori at any angles (normalized or physical coordinates). Arrays are numpy; save / load as .npz.
 """
 import json
+from functools import cached_property
 import numpy as np
+from .fourier import band_of, resize
 
 
 class Tori:
@@ -55,10 +57,16 @@ class Tori:
 
     def cm(self, m_x, m_y):
         """c_m = (c_m^(x), c_m^(y)) of the harmonic m = (m_x, m_y): (tori, 2); zero outside the band."""
-        Bx, By = self.band
-        if abs(m_x) > Bx or abs(m_y) > By:
-            return np.zeros((len(self), 2), complex)
-        return self.c[:, :, Bx+m_x, By+m_y]
+        out = np.zeros((len(self), 2), complex)
+        for tori, c in self.parts():
+            Bx, By = band_of(c)
+            if abs(m_x) <= Bx and abs(m_y) <= By:
+                out[tori] = c[:, :, Bx+m_x, By+m_y]
+        return out
+
+    def parts(self):
+        """The spectra as [(tori, c), ...], each c on its own band."""
+        return [(np.arange(len(self)), self.c)]
 
     def power(self):
         """The 2D spectra of the tori studies (spectra_2d.html): |c_m^(x)|^2 and |c_m^(y)|^2 over the linear power
@@ -71,11 +79,12 @@ class Tori:
     def normalized(self, theta_x, theta_y=0.):
         """(x, px, y, py) normalized, each of the shape (tori,) + broadcast(theta_x, theta_y)."""
         theta_x, theta_y = np.broadcast_arrays(np.asarray(theta_x, float), np.asarray(theta_y, float))
-        Bx, By = self.band
-        mx, my = np.arange(-Bx, Bx+1), np.arange(-By, By+1)
-        ex = np.exp(1j*np.multiply.outer(theta_x, mx))                     # (..., 2Bx+1)
-        ey = np.exp(1j*np.multiply.outer(theta_y, my))
-        z = np.einsum('tpab,...a,...b->tp...', self.c, ex, ey)            # (tori, plane, ...)
+        z = np.zeros((len(self), 2)+theta_x.shape, complex)                # (tori, plane, ...)
+        for tori, c in self.parts():
+            Bx, By = band_of(c)
+            ex = np.exp(1j*np.multiply.outer(theta_x, np.arange(-Bx, Bx+1)))      # (..., 2Bx+1)
+            ey = np.exp(1j*np.multiply.outer(theta_y, np.arange(-By, By+1)))
+            z[tori] = np.einsum('tpab,...a,...b->tp...', c, ex, ey)
         return np.stack([z[:, 0].real, -z[:, 0].imag, z[:, 1].real, -z[:, 1].imag])
 
     def physical(self, theta_x, theta_y=0.):
@@ -83,10 +92,10 @@ class Tori:
         u = self.normalized(theta_x, theta_y)
         return np.asarray(self.co).reshape((4,)+(1,)*(u.ndim-1))+self.scale*np.tensordot(self.W, u, axes=1)
 
-    def save(self, path):
+    def save(self, path, kind=None):
         arrays = {k: v for k, v in self.__dict__.items() if isinstance(v, np.ndarray)}
         other = {k: v for k, v in self.__dict__.items() if not isinstance(v, np.ndarray)}
-        np.savez(path, kind=self.kind, other=json.dumps(other, default=float), **arrays)
+        np.savez(path, kind=kind or self.kind, other=json.dumps(other, default=float), **arrays)
 
 
 class PropagativeTori(Tori):
@@ -109,11 +118,44 @@ class InvariantTori(Tori):
 
         J            the actions of the tori (for tori through points: the actions found)
         Q            (tori, 2) tunes (NaN for a plane at rest)
-        converged    the last Newton step moved the torus by less than limit_um
-        residual     the largest invariance error over the angles (normalized units)
-        point        the points (physical, at `at`) the tori pass through at theta = 0
-    """
+        error        ||e||_inf, the largest harmonic |e_m| of the error M(K(theta)) - K(theta + 2 pi Q)
+        converged    error <= tolerance (for tori through points: also miss)
+        diagnosis    converged, not converged or lost (particles lost or Newton diverged)
+        point, miss  the points (physical, at `at`) the tori pass through at theta = 0, and the distance of K(0) from
+                     them [sigma]
+        angles       angles per plane of the grid of each torus, 3 B + 1
+
+    The tori solved on a larger band keep it: blocks = [(tori, c), ...], one block per band. spectrum(k) is the
+    spectrum of torus k on its own band; c (cx, cy) puts all of them on the largest band, made when first used (with
+    many tori and one large band that is a lot of memory)."""
     kind = 'invariant'
+
+    @cached_property
+    def band(self):
+        return np.max([band_of(c) for _, c in self.blocks], axis=0)
+
+    @cached_property
+    def c(self):
+        Bx, By = self.band
+        c = np.zeros((len(self), 2, 2*Bx+1, 2*By+1), complex)
+        for tori, part in self.blocks:
+            c[tori] = resize(part, Bx, By)
+        return c
+
+    def spectrum(self, k):
+        """c (2, 2Bx+1, 2By+1) of torus k on its own band."""
+        for tori, part in self.blocks:
+            if k in tori:
+                return part[np.flatnonzero(tori == k)[0]]
+
+    def parts(self):
+        return self.blocks
+
+    def save(self, path):
+        fields = {k: v for k, v in self.__dict__.items() if k not in ('blocks', 'c', 'band')}
+        for i, (tori, part) in enumerate(self.blocks):
+            fields[f'block{i}_tori'], fields[f'block{i}_c'] = tori, part
+        Tori(**fields).save(path, self.kind)
 
 
 def load(path):
@@ -121,4 +163,9 @@ def load(path):
     d = np.load(path, allow_pickle=False)
     fields = json.loads(str(d['other']))
     fields.update({k: d[k] for k in d.files if k not in ('kind', 'other')})
+    blocks = []
+    while f'block{len(blocks)}_c' in fields:
+        blocks.append((fields.pop(f'block{len(blocks)}_tori'), fields.pop(f'block{len(blocks)}_c')))
+    if blocks:
+        fields['blocks'] = blocks
     return {'propagative': PropagativeTori, 'invariant': InvariantTori}.get(str(d['kind']), Tori)(**fields)

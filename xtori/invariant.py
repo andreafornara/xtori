@@ -2,33 +2,40 @@
 
     tori = invariant(line, J=J)                          # at the start of the line
     tori = invariant(line, points=xy, at='ip1')          # through physical points (x, px, y, py) at ip1
+    m = build_map(line, 'ip1')                           # the tracker once (slow on a large line), for any number of
+    tori = invariant(m, J=J)                             # calls
 
-The one-turn map from `at` in normalized coordinates (maps.py). Every torus starts from the circle of the linear map
-at its actions (through its point) and is solved by the Newton of solve.py (newton_step.py, fourier.py), all tori of
-a group in one batch. The groups:
-    two_angles  J_x > 0 and J_y > 0, on N x N angles
-    x_axis      J_y = 0: one angle, y at rest, on N angles
-    y_axis      J_x = 0: one angle, solved as an x_axis torus of the map with the planes x and y exchanged
+The one-turn map from `at` in normalized coordinates (maps.py). The tori are solved by the Newton of solve.py
+(newton_step.py, fourier.py) in three groups:
+    two angles  J_x > 0 and J_y > 0, on N x N angles
+    x axis      J_y = 0: one angle, y at rest, on N angles
+    y axis      J_x = 0: one angle, solved as x axis tori of the map with the planes x and y exchanged
 Its spectrum is c[a, B_x + m_x, B_y + m_y] of z_a = x_a - i px_a, |m| <= B = n_frequencies // 2; the grid has
-N = 3 B + 1 angles per plane (harmonics beyond B are cut at every step). A torus is converged when a Newton step moves
-it by less than `um_limit` micrometres (sqrt(dx^2 + dy^2), largest over the angles). The tori not converged start once
-more from the nearest converged torus (retry); a torus that still does not converge keeps its last torus and stays
-converged = False. The twist (how the tunes change with the actions) comes from the nearest tori (nearest_pairs) at no
-extra cost; a torus without two neighbours in independent directions takes it from the map (a few more map calls).
-Any number of tori: each group is solved in batches that fit in the free memory, each batch a sector of neighbouring
-tori.
+N = 3 B + 1 angles per plane (GRID; harmonics beyond B are cut at every step).
+
+A torus is converged when ||e||_inf, the largest harmonic |e_m| of its error E = M(K(theta)) - K(theta + 2 pi Q), is
+at most `tolerance` (a pure number: the coordinates are normalized); a torus through a point must also pass within
+`tolerance` of it. Every group goes through the same steps (solve_group):
+    1. all tori, from their start (circle_start, one_angle_start)
+    2. the lost tori (particles lost or Newton diverged) once more, from the nearest converged torus (from_nearest)
+    3. the tori not converged (their error does not go down any more) on twice the band, while that helps
+The twist (how the tunes change with the actions) comes from the nearest tori (nearest_pairs) at no extra cost; a
+torus without two neighbours in independent directions takes it from the map (a few more map calls). Any number of
+tori: they are solved in parts that fit in the free memory, each a sector of neighbouring tori.
 
 The resonances that drive the tori: resonances.py.
 """
 import os
 import time
+from types import SimpleNamespace
 import numpy as np
 from scipy.spatial import cKDTree
 from . import solve
-from .maps import load
-from .fourier import coefficients, shift, action, spectra
-from .newton_step import set_actions_and_origins, origins
+from .fourier import action, spectra, on_grid, band_of, resize, to_host
+from .maps import as_map
+from .newton_step import set_actions_and_origins
 from .propagative import physical_to_normalized, at_rest
+from .solve import NOT_CONVERGED, CONVERGED, LOST
 from .tori import InvariantTori
 
 RESONANCE = 1e-5                # harmonics with |1 - e^{2 pi i m.Q}| below this are not corrected (tracked lattice)
@@ -36,124 +43,340 @@ RESONANCE_ROUNDOFF = 1e-3       # the same for a map exact to double precision (
                                 # near high-order lines (4D) do not converge; 1e-3 leaves their resonant harmonics
                                 # less accurate (relative power up to 1e-11)
 STEPS = 60                      # most Newton steps
-BYTES = 600                     # memory per torus and per point of its grid of angles (measured about 370 on LHC)
+GRID = 3                        # N = GRID B + 1 angles per plane: with 3, the quadratic part of the map (harmonics up
+                                # to 2B) folds only beyond the band (2/3 rule)
+DOUBLINGS = 3                   # not converged: the band doubled at most this many times
+BYTES = 600                     # memory per grid point of the tori solved together, where they are solved
+HOST_BYTES = 250                # the same on the host, for tori solved on the GPU (their copies)
 
+
+# ------------------------------ memory ------------------------------------------------------------------------------
 
 def free_memory(xp):
-    """Free memory [bytes] for the tori: of the GPU, or of the host within the memory limit of the process."""
+    """Free memory [bytes]: of the GPU, or of the host within the memory limit of the process."""
     if xp is not np:
-        return xp.cuda.Device().mem_info[0]
+        return xp.cuda.Device().mem_info[0]+xp.get_default_memory_pool().free_bytes()
     free = os.sysconf('SC_AVPHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
     try:                                                # a cgroup memory limit (systemd-run -p MemoryMax=...)
         group = open('/proc/self/cgroup').read().strip().split(':')[-1]
         path = f'/sys/fs/cgroup{group}'
         limit = open(f'{path}/memory.max').read().strip()
         if limit != 'max':
-            free = min(free, int(limit)-int(open(f'{path}/memory.current').read()))
-    except (OSError, ValueError):
+            stat = dict(line.split() for line in open(f'{path}/memory.stat'))
+            files = int(stat['inactive_file'])+int(stat['active_file'])         # cached files: given back when needed
+            free = min(free, int(limit)-int(open(f'{path}/memory.current').read())+files)
+    except (OSError, ValueError, KeyError):
         pass
     return free
 
 
-def invariant(line, J=None, points=None, at=None, n_frequencies=31, context=None, nemitt=2.5e-6, um_limit=.5,
+def grid_points_that_fit(xp):
+    """How many grid points (tori x angles) can be solved together in the free memory: of the GPU and of the host."""
+    if xp is np:
+        return .9*free_memory(np)/BYTES
+    return min(.9*free_memory(xp)/BYTES, .9*free_memory(np)/HOST_BYTES)
+
+
+# ------------------------------ the tori ----------------------------------------------------------------------------
+
+def invariant(line, J=None, points=None, at=None, n_frequencies=31, context=None, nemitt=2.5e-6, tolerance=1e-6,
               log=print):
-    """The invariant tori of an xt.Line (see the top of this file), an InvariantTori (tori.py).
+    """The invariant tori of an xt.Line, or of its map (maps.build_map: at, context and nemitt are those given there),
+    see the top of this file. Returns an InvariantTori (tori.py).
 
     J: (tori, 2) actions [sigma^2/2]; or points: (tori, 4) or (tori, 2) physical (x, px, y, py) at `at`, the tori
     through them (K(0) = point; tori.J holds the actions found). One torus: J = [[Jx, Jy]].
     at: element name, index or s [m] (None: the start of the line).
-    n_frequencies: odd, harmonics |m_a| <= n_frequencies // 2. context: an Xsuite context (None: CPU).
-    nemitt: normalized emittance [m] of the sigmas (None: scale 1; um_limit then counts the unit as metres).
-    um_limit: a torus is converged when a Newton step moves it by less than this [um]."""
+    n_frequencies: odd, harmonics |m_a| <= n_frequencies // 2 (more for the tori that need it).
+    context: an Xsuite context (None: CPU).
+    nemitt: normalized emittance [m] of the sigmas (None: scale 1, the tolerance is then in the units of the line).
+    tolerance: a torus is converged when the largest harmonic of its invariance error, and its distance to the point,
+    are at most this."""
     assert (J is None) != (points is None), 'give J or points'
     assert n_frequencies % 2 == 1, 'n_frequencies must be odd'
-    the_map = load(line, at, None, context, nemitt, log)
+    the_map = as_map(line, at, None, context, nemitt, log)
     info = the_map.info
-    ray, point, physical = None, None, None
+    point, physical = None, None
     if points is None:
         J = np.atleast_2d(np.asarray(J, float))
-        phi = np.round(np.degrees(np.arctan2(np.sqrt(J[:, 1]), np.sqrt(J[:, 0]))), 6)
-        _, ray, count = np.unique(phi, return_inverse=True, return_counts=True)
-        ray = np.where(count[ray] > 1, ray, -1)                             # a ray: two tori or more
-    else:
+    else:                                                               # first guess: the circles through the points
         physical = np.atleast_2d(np.asarray(points, float))
         physical = np.pad(physical, ((0, 0), (0, 4-physical.shape[1])))
         point = physical_to_normalized(physical, info['co_start'], np.array(info['W_start']), info['scale'])
         J = at_rest(np.stack([point[:, 0]**2+point[:, 1]**2, point[:, 2]**2+point[:, 3]**2], axis=1)/2)
         point[:, :2][J[:, 0] == 0], point[:, 2:][J[:, 1] == 0] = 0, 0
-        ray = np.full(len(J), -1)
-    result = solved(the_map, np.sqrt(2*J), ray, n_frequencies//2, um_limit, log, point)
-    return InvariantTori(J=result['J'], Q=result['Q'], c=result['c'], band=result['band'], angles=result['angles'],
-                         converged=result['converged'], residual=result['residual'],
-                         last_step_um=result['last_step_um'], steps=result['steps'], point=physical,
-                         co=np.array(info['co_start']), W=np.array(info['W_start']), scale=info['scale'],
-                         at=info['start'], nemitt=info['nemitt'], limit_um=um_limit, noise=the_map.noise,
-                         tunes=the_map.tunes, seconds=result['seconds'], map_points=result['map_points'])
 
-
-def solved(the_map, r, ray, B, limit, log, point=None):
-    """The tori of amplitudes r (tori, 2), group by group (two_angles, x_axis, y_axis), harmonics up to B, as a dict.
-    point (tori, 4): the tori through these normalized points (r: the first guess)."""
-    J = r*r/2
-    band = [B if np.any(r[:, a] > 0) else 0 for a in range(2)]          # no angle in a plane: only m = 0
-    result = dict(J=J, r=r, ray=ray, phi=np.degrees(np.arctan2(r[:, 1], r[:, 0])), Q=np.full((len(J), 2), np.nan),
-                  c=np.zeros((len(J), 2, 2*band[0]+1, 2*band[1]+1), complex), residual=np.full(len(J), np.inf),
-                  converged=np.zeros(len(J), bool), last_step_um=np.full(len(J), np.nan), steps=np.zeros(len(J), int),
-                  band=np.array(band), angles=3*B+1)
     solve.use(the_map.xp)
+    one_turn = OneTurn(the_map)
     clock = time.perf_counter()
-    groups = dict(two_angles=np.flatnonzero((J[:, 0] > 0) & (J[:, 1] > 0)),
-                  x_axis=np.flatnonzero((J[:, 0] > 0) & (J[:, 1] == 0)),
-                  y_axis=np.flatnonzero((J[:, 0] == 0) & (J[:, 1] > 0)))
-    # Batches that fit in the free memory, each a sector of neighbouring tori (by angle, then amplitude)
-    free = free_memory(the_map.xp)
-    points = 0
-    for name, g in groups.items():
-        if len(g) == 0:
-            continue
-        per_torus = BYTES*(3*B+1)**(2 if name == 'two_angles' else 1)
-        batches = int(np.ceil(len(g)*per_torus/(.9*free)))
-        if batches > 1:
-            log(f'{name}: {len(g)} tori in {batches} batches ({free/1e9:.1f} GB free)')
-        g = g[np.lexsort((np.hypot(r[g, 0], r[g, 1]), result['phi'][g]))]
-        for part in np.array_split(g, batches):
-            points += solve_group(the_map, result, name, part, B, limit, log, point)
+    tori = solve_tori(one_turn, J, n_frequencies//2, tolerance, log, point)
+    seconds = time.perf_counter()-clock
+    converged = tori.status == CONVERGED
+    log(f'{len(J)} tori ({converged.sum()} converged) in {seconds:.0f} s, {one_turn.points/1e6:.1f} M map points')
+    return InvariantTori(J=tori.J, Q=tori.Q, blocks=blocks(tori.c), converged=converged,
+                         diagnosis=np.array(['not converged', 'converged', 'lost'])[tori.status],
+                         error=tori.error, miss=tori.miss, steps=tori.steps,
+                         angles=np.array([GRID*max(band_of(c))+1 for c in tori.c]),
+                         tolerance=tolerance, point=physical, seconds=seconds, map_points=one_turn.points,
+                         co=np.array(info['co_start']), W=np.array(info['W_start']), scale=info['scale'],
+                         at=info['start'], nemitt=info['nemitt'], noise=the_map.noise, tunes=the_map.tunes)
+
+
+def blocks(c):
+    """The spectra c (list of (2, 2Bx+1, 2By+1)) as [(tori, c), ...], one array per band."""
+    shapes = [a.shape for a in c]
+    groups = [np.array([k for k, shape in enumerate(shapes) if shape == one]) for one in sorted(set(shapes))]
+    return [(tori, np.stack([c[k] for k in tori])) for tori in groups]
+
+
+class OneTurn:
+    """The one-turn map of whole tori: one_turn(K) = M(K), K (tori, 4, Nx, Ny). exchanged: of the map with the planes x
+    and y exchanged. points: the number of map points so far."""
+
+    def __init__(self, the_map, exchanged=False):
+        self.map, self.exchanged, self.points = the_map, exchanged, 0
+        self.tunes = np.array(the_map.tunes)[::-1] if exchanged else np.array(the_map.tunes)
+
+    def __call__(self, K):
+        self.points += K.shape[0]*K.shape[2]*K.shape[3]
+        if self.exchanged:
+            K = exchange(K)
+        image = solve.np.stack(self.map.one_turn(K[:, 0], K[:, 1], K[:, 2], K[:, 3]), axis=1)
+        return exchange(image) if self.exchanged else image
+
+
+def exchange(K):
+    """The planes x and y exchanged: coordinates (y, py, x, px)."""
+    return K[:, [2, 3, 0, 1]]
+
+
+def solve_tori(one_turn, J, B, tolerance, log, point=None):
+    """The tori of actions J (tori, 2), or through the normalized points (tori, 4) (J: the first guess), harmonics up to
+    B, group by group. Returns their J, Q, c (list of spectra), error, miss, steps, status."""
+    n = len(J)
+    tori = SimpleNamespace(J=J.copy(), Q=np.full((n, 2), np.nan), c=[np.zeros((2, 1, 1), complex)]*n,
+                           error=np.full(n, np.inf), miss=np.full(n, np.nan), steps=np.zeros(n, int),
+                           status=np.full(n, LOST))
+
+    x, y = J[:, 0] > 0, J[:, 1] > 0
+    g = np.flatnonzero(x & y)                                           # two angles
+    if len(g):
+        if point is None:
+            P, start = None, one_angle_start(one_turn, J[g], B, tolerance)
+        else:
+            P, start = point[g], circle_start(one_turn, J[g], B, point[g])
+        put(tori, g, solve_group(one_turn, J[g], start, B, tolerance, log, P))
+    g = np.flatnonzero(x & ~y)                                          # the x axis
+    if len(g):
+        P = None if point is None else point[g]
+        start = circle_start(one_turn, J[g], B, P)
+        put(tori, g, solve_group(one_turn, J[g], start, B, tolerance, log, P))
+    g = np.flatnonzero(~x & y)                                          # the y axis: the x axis of the exchanged map
+    if len(g):
+        other = OneTurn(one_turn.map, exchanged=True)
+        P = None if point is None else exchange(point[g])
+        start = circle_start(other, J[g][:, ::-1], B, P)
+        found = solve_group(other, J[g][:, ::-1], start, B, tolerance, log, P)
+        found.J, found.Q = found.J[:, ::-1], found.Q[:, ::-1]
+        found.c = [c[::-1].transpose(0, 2, 1) for c in found.c]
+        put(tori, g, found)
+        one_turn.points += other.points
     if point is not None:
-        points += off_axis(the_map, result, point, B, limit, log)
-    result['seconds'] = time.perf_counter()-clock
-    result['map_points'] = points
-    log(f'{len(J)} tori ({result["converged"].sum()} converged) on {3*B+1} angles per plane in '
-        f'{result["seconds"]:.0f} s, {points/1e6:.1f} M map points')
-    return result
+        off_axis(one_turn, tori, point, B, tolerance, log)
+    return tori
 
 
-def off_axis(the_map, result, point, B, limit, log):
-    """Points on an axis missed by more than limit [um] by their torus with one angle, whose plane at rest is driven
-    (Henon 4D on the y axis: px += -y^2). They lie on a torus with two angles: solved again as such, from the torus with
-    one angle plus, in its plane at rest, the circle through the point. Returns the number of map points used."""
-    z0 = result['c'].sum(axis=(2, 3))                                   # z(0) of every torus
-    miss = point-np.stack([z0[:, 0].real, -z0[:, 0].imag, z0[:, 1].real, -z0[:, 1].imag], axis=1)
-    xy = 1e6*the_map.info['scale']*np.array(the_map.info['W_start'])[[0, 2]]
-    miss_um = np.hypot(*(xy@miss.T))
-    axis = (result['J'][:, 0] == 0) | (result['J'][:, 1] == 0)
-    redo = np.flatnonzero(axis & result['converged'] & (miss_um > limit))
-    if not len(redo):
-        return 0
-    b = result['band']                                                  # room for the harmonics of both planes
-    result['c'] = np.pad(result['c'], ((0, 0), (0, 0), (B-b[0], B-b[0]), (B-b[1], B-b[1])))
-    result['band'] = np.array([B, B])
-    rest = np.where(result['J'][redo, 1] == 0, 1, 0)                    # the plane at rest of each torus
-    c = result['c'][redo].copy()
-    zmiss = miss[redo, 2*rest]-1j*miss[redo, 2*rest+1]
-    c[rest == 1, 1, B, B+1] += zmiss[rest == 1]
-    c[rest == 0, 0, B+1, B] += zmiss[rest == 0]
-    Q = result['Q'][redo].copy()
-    Q[np.isnan(Q)] = np.array(the_map.tunes)[rest]
-    result['J'][redo, rest] = np.abs(zmiss)**2/2
-    points = solve_group(the_map, result, 'two_angles', redo, B, limit, log, point, start=(c, Q), alone=True)
-    log(f'{len(redo)} points on an axis missed by their torus with one angle (up to {miss_um[redo].max():.2g} um): '
-        f'again with two angles, {result["converged"][redo].sum()} converged')
-    return points
+def put(tori, g, found):
+    """The tori found (solve_group) are the tori g."""
+    tori.J[g], tori.Q[g], tori.error[g] = found.J, found.Q, found.error
+    tori.steps[g], tori.status[g] = found.steps, found.status
+    for k, c in zip(g, found.c):
+        tori.c[k] = c
+
+
+def off_axis(one_turn, tori, point, B, tolerance, log):
+    """The distance tori.miss of every torus from its point. Points on an axis missed by their torus with one angle,
+    because its plane at rest is driven (Henon 4D on the y axis: px += -y^2), lie on a torus with two angles: solved
+    again as such, from the torus with one angle plus, in the plane at rest, the circle through the point."""
+    z = point[:, [0, 2]]-1j*point[:, [1, 3]]                            # x - i px and y - i py of the points
+
+    def missed():                                                       # K(0) is the sum of the harmonics
+        return z-np.array([c.sum(axis=(1, 2)) for c in tori.c])
+    miss = missed()
+    tori.miss = np.linalg.norm(miss, axis=1)
+    one_angle = (tori.J[:, 0] == 0) != (tori.J[:, 1] == 0)
+    g = np.flatnonzero(one_angle & (tori.status == CONVERGED) & (tori.miss > tolerance))
+    if not len(g):
+        return
+    n = np.arange(len(g))
+    rest = np.argmin(tori.J[g], axis=1)                                 # the plane at rest of each torus
+    radius = miss[g, rest]                                              # of the circle, with its phase
+    c = np.array([resize(tori.c[k], B, B) for k in g])
+    c[n, rest, B+1-rest, B+rest] += radius                              # the harmonic (1, 0) of x or (0, 1) of y
+    J = tori.J[g]
+    J[n, rest] = np.abs(radius)**2/2
+    Q = np.where(np.isnan(tori.Q[g]), one_turn.tunes, tori.Q[g])
+    phi = np.angle(np.stack([c[:, 0, B+1, B], c[:, 1, B, B+1]], axis=1))    # the point is at angle 0 of c
+    put(tori, g, solve_group(one_turn, J, (c, Q, phi), B, tolerance, log, point[g]))
+    tori.miss = np.linalg.norm(missed(), axis=1)
+    log(f'{len(g)} points on an axis not on a torus with one angle, again with two angles: '
+        f'{(tori.status[g] == CONVERGED).sum()} converged')
+
+
+# ------------------------------ the start of the tori: spectra c, tunes Q and the angles phi of the points -----------
+
+def circle_spectra(J, B):
+    """The spectra of the circles of actions J (tori, 2): the harmonics (1, 0) of x and (0, 1) of y."""
+    c = np.zeros((len(J), 2, 2*B+1, 2*B+1), complex)
+    c[:, 0, B+1, B], c[:, 1, B, B+1] = np.sqrt(2*J[:, 0]), np.sqrt(2*J[:, 1])
+    return c
+
+
+def circle_start(one_turn, J, B, point=None):
+    """The circles and their tunes after one turn (a plane at rest: its linear tune). A point is at the phases of
+    x - i px and y - i py."""
+    one_angle = np.all(J[:, 1] == 0)
+    c = circle_spectra(J, B)
+    if one_angle:
+        c = c[..., B:B+1]
+    N = GRID*B+1
+    Q = to_host(solve.circle_tunes(one_turn, on_grid(c, N, 1 if one_angle else N)))
+    if one_angle:
+        Q[:, 1] = one_turn.tunes[1]
+    phi = None if point is None else np.angle(point[:, [0, 2]]-1j*point[:, [1, 3]])
+    return c, Q, phi
+
+
+def one_angle_start(one_turn, J, B, tolerance):
+    """For tori with two angles: the torus with one angle of the larger plane (the smaller plane at rest, its driven
+    response solved), plus the circle of the smaller plane. Where that torus is lost: the circles."""
+    n = len(J)
+    small = np.argmin(J, axis=1)                                        # the smaller plane of each torus
+    J1 = J.copy()
+    J1[np.arange(n), small] = 0
+    one = solve_tori(one_turn, J1, B, tolerance, log=lambda *a: None)
+    c = circle_spectra(J, B)
+    for k in np.flatnonzero(one.status != LOST):
+        c[k, 1-small[k]] = 0                                            # the larger plane: of the torus found
+        c[k] += resize(one.c[k], B, B)
+    Q = np.where(np.isnan(one.Q), one_turn.tunes, one.Q)                # the plane at rest: its linear tune
+    return c, Q, None
+
+
+# ------------------------------ one group of tori --------------------------------------------------------------------
+
+def solve_group(one_turn, J, start, B, tolerance, log, point=None):
+    """The tori of actions J (tori, 2), or through the points, all with two angles or all with one (y at rest), from
+    start = (c, Q, phi), in the three steps at the top of this file."""
+    c, Q, phi = start
+    n = len(J)
+    tori = SimpleNamespace(J=J.copy(), Q=Q, c=list(c), phi=phi, error=np.full(n, np.inf), miss=np.zeros(n),
+                           steps=np.zeros(n, int), status=np.full(n, LOST))
+    # 1. all tori
+    newton(one_turn, tori, np.arange(n), B, tolerance, log, point)
+    # 2. the lost ones, from the nearest converged torus
+    lost = np.flatnonzero(tori.status == LOST)
+    if len(lost) and np.any(tori.status == CONVERGED):
+        from_nearest(tori, lost, J, B, point)
+        newton(one_turn, tori, lost, B, tolerance, log, point)
+        log(f'{len(lost)} tori lost, again from the nearest converged torus: '
+            f'{(tori.status[lost] == CONVERGED).sum()} converged')
+    # 3. the ones not converged, on twice the band, as long as their error goes down
+    left = np.flatnonzero(tori.status == NOT_CONVERGED)
+    for _ in range(DOUBLINGS):
+        if not len(left):
+            break
+        B = 2*B
+        better = newton(one_turn, tori, left, B, tolerance, log, point)
+        log(f'{len(left)} tori not converged, again on {GRID*B+1} angles: '
+            f'{(tori.status[left] == CONVERGED).sum()} converged')
+        left = better[tori.status[better] == NOT_CONVERGED]
+
+    # Tunes outside [-1, 2] are not tunes (a diverged Newton): no torus
+    none = ~np.isfinite(tori.error) | np.any((tori.Q < -1) | (tori.Q > 2), axis=1)
+    tori.Q[none], tori.error[none], tori.status[none] = np.nan, np.inf, LOST
+    for k in np.flatnonzero(none):
+        tori.c[k] = np.full_like(tori.c[k], np.nan)
+    if np.all(J[:, 1] == 0):
+        tori.Q[:, 1] = np.nan                                           # the plane at rest has no tune
+    if point is not None:                                               # the angles moved so that K(0) = point
+        for k in range(n):
+            Bx, By = band_of(tori.c[k])
+            m_phi = np.add.outer(np.arange(-Bx, Bx+1)*tori.phi[k, 0], np.arange(-By, By+1)*tori.phi[k, 1])
+            tori.c[k] = tori.c[k]*np.exp(1j*m_phi)
+    return tori
+
+
+def newton(one_turn, tori, t, B, tolerance, log, point=None):
+    """Newton on the tori t, from what they are now, harmonics up to B, in parts that fit in the memory. A new torus is
+    kept if its error is lower. Returns the tori kept."""
+    xp = solve.np
+    one_angle = np.all(tori.J[:, 1] == 0)
+    Nx, Ny = GRID*B+1, 1 if one_angle else GRID*B+1
+    resonance = RESONANCE_ROUNDOFF if one_turn.map.noise < 1e-14 else RESONANCE
+    r = amplitudes(tori.J)
+    t = t[np.lexsort((np.hypot(r[t, 0], r[t, 1]), np.round(np.arctan2(r[t, 1], r[t, 0]), 8)))]   # by angle, then size
+    parts = int(np.ceil(len(t)*5*Nx*Ny/max(1, grid_points_that_fit(xp))))      # 5: a torus and up to 4 neighbours
+    parts = min(max(parts, 1), len(t))
+    if parts > 1:
+        log(f'{len(t)} tori on {Nx} angles in {parts} parts')
+    kept = []
+    for part in np.array_split(t, parts):
+        # The part and, for its twist, the nearest converged tori (frozen)
+        others = np.setdiff1d(np.flatnonzero(tori.status == CONVERGED), part)
+        pool = np.concatenate([part, others])
+        used = np.unique(nearest_pairs(r[pool], across=not one_angle)[:len(part)])
+        pool = np.concatenate([part, pool[used[used >= len(part)]]])
+        pairs = xp.asarray(nearest_pairs(r[pool], across=not one_angle))
+        n = len(part)
+        P, phi = None, None
+        if point is not None:
+            P, phi = xp.asarray(point[pool]), xp.asarray(tori.phi[pool])
+        J = xp.asarray(tori.J[pool])
+        K = set_actions_and_origins(on_grid([tori.c[k] for k in pool], Nx, Ny), J)
+        K, Q, E, steps, phi, status = solve.solve(
+            one_turn, K, xp.asarray(tori.Q[pool]), J, B, pairs, tolerance, resonance=resonance, steps=STEPS,
+            frozen=xp.arange(len(pool)) >= n, point=P, phi=phi)
+
+        error = to_host(solve.spectral_error(E[:n]))
+        miss = np.zeros(n) if point is None else to_host(solve.distance(K[:n], phi[:n], P[:n]))
+        better = np.flatnonzero(np.maximum(error, miss) < np.maximum(tori.error[part], tori.miss[part]))  # (not NaN)
+        k = part[better]
+        kept.append(k)
+        if not len(k):                                                  # (cupy: no FFT of an empty batch)
+            continue
+        K = K[xp.asarray(better)]
+        for torus, c in zip(k, spectra(K, (B, 0 if one_angle else B))):
+            tori.c[torus] = c
+        tori.Q[k], tori.status[k] = to_host(Q)[better], to_host(status)[better]
+        tori.error[k], tori.miss[k] = error[better], miss[better]
+        tori.steps[k] += to_host(steps)[better]
+        if point is not None:                                           # the actions and the angles found
+            tori.J[k], tori.phi[k] = to_host(action(K)), to_host(phi)[better]
+    return np.concatenate(kept)
+
+
+def from_nearest(tori, lost, J, B, point=None):
+    """The lost tori replaced by the converged torus nearest to their actions J. Through points: with the actions of that
+    torus, and the point at the angles of its nearest grid point."""
+    good = np.flatnonzero(tori.status == CONVERGED)
+    nearest = good[cKDTree(amplitudes(tori.J[good])).query(amplitudes(J[lost]))[1]]
+    for k, near in zip(lost, nearest):
+        tori.c[k] = tori.c[near]
+    tori.Q[lost], tori.error[lost] = tori.Q[nearest], np.inf
+    if point is None:
+        return
+    tori.J[lost] = tori.J[nearest]
+    N = GRID*B+1
+    K = to_host(on_grid([tori.c[k] for k in lost], N, 1 if np.all(J[:, 1] == 0) else N))
+    away = np.sum((K-point[lost][:, :, None, None])**2, axis=1)
+    i, j = np.unravel_index(np.argmin(away.reshape(len(lost), -1), axis=1), away.shape[1:])
+    tori.phi[lost] = 2*np.pi*np.stack([i/away.shape[1], j/away.shape[2]], axis=1)
+
+
+def amplitudes(J):
+    """r = sqrt(2 J) (0 for a negative action, of a torus lost)."""
+    return np.sqrt(2*np.maximum(J, 0))
 
 
 def nearest_pairs(r, across=True, candidates=64):
@@ -207,122 +430,22 @@ def nearest_pairs(r, across=True, candidates=64):
     return np.where(pairs == -2, itself, pairs)
 
 
-def swap(K):
-    """The planes x and y exchanged: coordinates (y, py, x, px)."""
-    return K[:, [2, 3, 0, 1]]
+# ------------------------------ check -------------------------------------------------------------------------------
 
-
-def solve_group(the_map, result, name, g, B, limit, log, point=None, start=None, alone=False):
-    """Solve the tori g of one group (two_angles, x_axis or y_axis), retry the ones not converged, and fill the result.
-    point: the tori through these points (all tori). start: spectra and tunes (c, Q) of the tori g to start from
-    (None: circles). alone: the twist from the map, not from the nearest tori. Returns the number of map points used."""
-    cp = solve.np
-    N = 3*B+1                                                   # angles per plane
-    J = result['J'][g]
-    P = None if point is None else cp.asarray(point[g][:, [2, 3, 0, 1]] if name == 'y_axis' else point[g])
-    if name == 'y_axis':                                        # an x axis torus of the swapped map
-        J = np.ascontiguousarray(J[:, ::-1])
-    W = np.array(the_map.info['W_start'])
-    xy = cp.asarray(1e6*the_map.info['scale']*W[[0, 2]])       # (x, y) [um] of the normalized coordinates
-    tracked = [0]                                               # map points used
-
-    def one_turn(K):
-        """M(K), K (tori, 4, Nx, Ny)."""
-        tracked[0] += K.shape[0]*K.shape[-2]*K.shape[-1]
-        if name == 'y_axis':
-            x, px, y, py = swap(K).transpose(1, 0, 2, 3)
-            return swap(cp.stack(the_map.one_turn(x, px, y, py), axis=1))
-        return cp.stack(the_map.one_turn(K[:, 0], K[:, 1], K[:, 2], K[:, 3]), axis=1)
-
-    def micrometres(dK):
-        """The largest sqrt(dx^2 + dy^2) [um] over the angles, per torus."""
-        if name == 'y_axis':
-            dK = swap(dK)
-        d = cp.tensordot(xy, dK, axes=([1], [1]))               # (2, tori, Nx, Ny)
-        return cp.max(cp.hypot(d[0], d[1]).reshape(len(dK), -1), axis=1)
-
-    # start: the circles and their tunes; with one angle the y plane at rest keeps its linear tune. Every torus has
-    # its angle origins at zero; a point is at the angles phi0 of its torus (on a circle: the phases of x - i px and
-    # y - i py)
-    Ny = N if name == 'two_angles' else 1
-    phi0 = None
-    if start is None:
-        K0 = solve.circle(cp.asarray(J), N, Ny)
-        if P is not None:
-            phi0 = cp.angle(P[:, [0, 2]]-1j*P[:, [1, 3]])
-        Q0 = solve.circle_tunes(one_turn, K0)
-        if Ny == 1:
-            Q0[:, 1] = the_map.tunes[0] if name == 'y_axis' else the_map.tunes[1]
-    else:                                                       # the given spectra on the N x Ny grid
-        c, Q0 = start
-        m = np.arange(-B, B+1) % N
-        F = np.zeros((len(c), 2, N, Ny), complex)
-        F[:, :, m[:, None], m[None, :]] = c
-        z = np.fft.ifft2(F)*N*Ny
-        K0 = cp.asarray(np.stack([z[:, 0].real, -z[:, 0].imag, z[:, 1].real, -z[:, 1].imag], axis=1))
-        Q0 = cp.asarray(Q0)
-        if P is not None:                                       # the point at angle 0: origins to zero
-            phi0 = origins(K0)
-            K0 = set_actions_and_origins(K0, cp.asarray(J))
-    local = nearest_pairs(np.sqrt(2*J), across=name == 'two_angles')
-    local = None if alone or np.all(local < 0) else cp.asarray(local)      # None: the twist from the map
-    resonance = RESONANCE_ROUNDOFF if the_map.noise < 1e-14 else RESONANCE
-
-    def run(start, phi, J, E=None, frozen=None):
-        return solve.solve(one_turn, cp.asarray(J), N, B, local, micrometres, limit, resonance=resonance,
-                           steps=STEPS, start=start, E=E, frozen=frozen, point=P, phi=phi)
-
-    K, Q, E, converged, last, steps, phi = run((K0, Q0), phi0, J)
-
-    # retry: the tori not converged once more, from the nearest converged torus (actions set again); the converged
-    # ones frozen, neighbours for the twist
-    ok = solve.to_host(converged)
-    failed = np.flatnonzero(~ok)
-    if len(failed) and ok.any():
-        good = np.flatnonzero(ok)
-        r = np.sqrt(2*J)
-        nearest = good[np.argmin(np.linalg.norm(r[good][None]-r[failed][:, None], axis=2), axis=1)]
-        f, n = cp.asarray(failed), cp.asarray(nearest)
-        K0, Q0, J0, phi0 = K.copy(), Q.copy(), J.copy(), None if P is None else phi.copy()
-        Q0[f] = Q[n]
-        if P is None:
-            K0[f] = set_actions_and_origins(K[n], cp.asarray(J[failed]))
-        else:                                                   # the nearest torus as it is, with its actions; the
-            K0[f] = K[n]                                        # point at its grid point nearest to the point
-            J0[failed] = solve.to_host(action(K[n]))
-            distance = cp.sum((K[n]-P[f][:, :, None, None])**2, axis=1).reshape(len(failed), -1)
-            i, j = cp.unravel_index(cp.argmin(distance, axis=1), K.shape[-2:])
-            phi0[f] = 2*np.pi*cp.stack([i/K.shape[-2], j/K.shape[-1]], axis=1)
-        K2, Q2, E2, converged2, last2, steps2, phi2 = run((K0, Q0), phi0, J0, E, cp.asarray(ok))
-        K[f], Q[f], E[f], converged[f], last[f], steps[f] = K2[f], Q2[f], E2[f], converged2[f], last2[f], steps2[f]
-        if P is not None:
-            phi[f] = phi2[f]
-        log(f'{name}: {len(failed)} tori not converged, again from the nearest converged torus: '
-            f'{int(solve.to_host(converged2)[failed].sum())} converged')
-
-    # the result, in the planes of the map; through points: the angles moved so that K(0) = point
-    if P is not None:
-        K = shift(K, phi/(2*np.pi))
-    if name == 'y_axis':
-        K = swap(K).transpose(0, 1, 3, 2)                       # the angle back to theta_y
-        Q = Q[:, ::-1].copy()
-        Q[:, 0] = cp.nan
-    elif name == 'x_axis':
-        Q[:, 1] = cp.nan
-    if P is not None:                                           # the actions of the tori found
-        result['J'][g] = solve.to_host(action(K))
-    residual = solve.to_host(cp.abs(E).reshape(len(E), -1).max(axis=1))
-    residual[~np.isfinite(residual)] = np.inf
-    Q, c = solve.to_host(Q), spectra(K, result['band'])
-    # Safety: tunes outside [-1, 2] are not tunes (a diverged Newton). Such a torus gets NaN tunes and spectrum: huge
-    # numbers there would spoil whatever uses the spectra.
-    angle = ~np.isnan(Q)                                        # the planes with an angle (NaN: plane at rest)
-    garbage = np.any(angle & ~((Q > -1) & (Q < 2)), axis=1) | ~np.all(np.isfinite(c), axis=(1, 2, 3))
-    Q[garbage], c[garbage], residual[garbage] = np.nan, np.nan, np.inf
-    result['Q'][g] = Q
-    result['c'][g] = c
-    result['residual'][g] = residual
-    result['converged'][g] = solve.to_host(converged)
-    result['last_step_um'][g] = solve.to_host(last)
-    result['steps'][g] = solve.to_host(steps)
-    return tracked[0]
+def validate(the_map, tori):
+    """||e||_inf of the tori on 1.5 times their angles, so also the harmonics of the error that the grid of the solve
+    folds back: a check independent of the solve. the_map: build_map, where the tori are."""
+    solve.use(the_map.xp)
+    xp, one_turn = the_map.xp, OneTurn(the_map)
+    error = np.full(len(tori), np.inf)
+    for k, c in tori.parts():
+        found = np.all(np.isfinite(c), axis=(1, 2, 3))                  # (NaN: no torus)
+        k, c = k[found], c[found]
+        Nx, Ny = [3*(GRID*b+1)//2 if b else 1 for b in band_of(c)]
+        size = max(1, int(grid_points_that_fit(xp)/(Nx*Ny)))            # tori per part
+        for i in range(0, len(k), size):
+            part = k[i:i+size]
+            Q = xp.asarray(np.nan_to_num(tori.Q[part]))                 # (a plane at rest has no angle)
+            E = solve.error(one_turn, on_grid(c[i:i+size], Nx, Ny), Q)
+            error[part] = to_host(solve.spectral_error(E))
+    return np.where(np.isnan(error), np.inf, error)

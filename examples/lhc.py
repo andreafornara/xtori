@@ -1,35 +1,43 @@
-# %% HL-LHC beam 1 at top energy (no errors, octupoles off): propagative tori IP1 -> IP5 and over one turn, and
-# invariant tori at IP1. Run cell by cell, or as a script.
-# A GPU context compiles the tracking kernel once (about 15 min, 18 GB of memory); xtori.gpu_context(device, cache=...)
-# keeps it on disk for the next runs.
+# %% HL-LHC beam 1 at top energy: invariant tori at IP1 from actions and through points. Run cell by cell (VS Code
+# interactive window, Jupyter): the first two cells build the tracker ONCE, every later cell is a study on it.
 import numpy as np
 import matplotlib.pyplot as plt
+import xobjects as xo
 import xtrack as xt
 import xtori
 
-# %% Settings
 LINE = '../../Tori_testing/lattices/lhc/lhc_top_b1_oct0.json'     # an Xsuite line (json)
-CONTEXT = None                      # None: CPU; xtori.gpu_context(2, cache='.cache') for GPU 2
-r = 6*np.arange(1, 11)/10           # amplitudes [sigma] on the diagonal r_x = r_y
-J = np.stack([r**2/2, r**2/2], axis=1)
+CONTEXT = xo.ContextCpu(omp_num_threads=16)     # or a GPU: xtori.gpu_context(2, cache='.cache') (the kernel of a new
+                                                # kind of line compiles in about 15 min and 18 GB, then stays in cache)
 
+# %% The tracker, once (minutes on a large line). Run this cell again only to change the line, the place or the context
 line = xt.Line.from_json(LINE)
+lhc = xtori.build_map(line, 'ip1', context=CONTEXT)
 
-# %% Propagative: circles at IP1, after IP1 -> IP5 and after one turn. Invariant: tori at IP1
-ip1_ip5 = xtori.propagative(line, J=J, start='ip1', end='ip5', n_frequencies=41, context=CONTEXT)
-turn = xtori.propagative(line, J=J, start='ip1', n_frequencies=41, context=CONTEXT)
-inv = xtori.invariant(line, J=J, at='ip1', n_frequencies=41, um_limit=.5, context=CONTEXT)
+# %% Study 1: the diagonal r_x = r_y up to 6 sigma
+r = 6*np.arange(1, 11)/10
+diagonal = xtori.invariant(lhc, J=np.stack([r**2/2, r**2/2], axis=1), tolerance=1e-6)
+print(diagonal.diagnosis, diagonal.Q)
+
+# %% Study 2: the tori through physical points (x, px, y, py) at IP1, the same tracker and the same tolerance
+points = diagonal.physical(1., 2.)[:, :5].T
+through = xtori.invariant(lhc, points=points, tolerance=1e-6)
+print('actions found', through.J[:, 0], 'distance to the points [sigma]', through.miss)
+
+# %% Study 3: circles after one turn (propagative tori: no Newton)
+circles = xtori.propagative(lhc, J=diagonal.J)
+
 
 # %% Plot: the largest nonlinear harmonic of x - i px relative to the linear one, against the amplitude
 def nonlinear(tori):
     Bx, By = tori.band
     cx = np.abs(tori.cx)                    # |c_m^(x)|
-    linear = np.abs(tori.cm(1, 0)[:, 0])    # |c_(1,0)^(x)|
     cx[:, Bx+1, By] = 0
-    return cx.max(axis=(1, 2))/linear
+    return cx.max(axis=(1, 2))/np.abs(tori.cm(1, 0)[:, 0])
+
 
 fig, ax = plt.subplots(figsize=(6, 4.5), layout='constrained')
-for tori, name in ((ip1_ip5, 'propagative IP1 -> IP5'), (turn, 'propagative, one turn'), (inv, 'invariant')):
+for tori, name in ((circles, 'propagative, one turn'), (diagonal, 'invariant')):
     ax.semilogy(r, nonlinear(tori), 'o-', label=name)
 ax.set(xlabel='r_x = r_y [sigma]', ylabel='largest nonlinear harmonic / linear', title='HL-LHC b1, octupoles off')
 ax.legend()
