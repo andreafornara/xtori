@@ -32,6 +32,7 @@ plt.pcolormesh(t.mx, t.my, np.log10(px[k]).T)          # torus k, m_x horizontal
 t.Q, t.J, t.converged, t.diagnosis, t.error
 t.physical(theta_x, theta_y)        # (x, px, y, py) [m, rad] on the tori
 xtori.resonances(t)                 # resonance lines that cross the footprint and their power on every torus
+xtori.resonance_map(t)              # the figure of the tori and of these lines, in the plane of the amplitudes
 ```
 
 ## When is a torus converged?
@@ -45,6 +46,16 @@ There is one setting, `tolerance` (default 1e-6). A torus is converged when the 
 - **lost**: particles were lost, or the iterations diverged.
 
 `xtori.validate(m, t)` computes the error again on 1.5 times the angles, as an independent check.
+
+## The resonance map
+
+`xtori.resonance_map(t)` draws the tori in the plane of their amplitudes `t.r` = √(2J). It needs tori that cover an area of this plane, the more the better. Nothing is tracked: everything comes from the spectra and the tunes.
+
+- **Dots:** a torus is grey, or has the colour of the line that drives it most. The strength of the colour is `share`: the harmonic of the line over the largest nonlinear harmonic of the torus. Yellow is not converged, red is lost.
+- **Lines in colour:** those that drive at least one torus with a share of 0.2.
+- **Lines in black:** the other lines on which the failed tori concentrate, more than beside the line (Fisher's exact test, 1 % probability to find one by chance). With few tori these lines are not found.
+- **No line at all:** no resonance is strong at these amplitudes, as for the LHC line of `examples/lhc.py`.
+- **Place of the lines:** the tunes are interpolated between the converged tori.
 
 ## Conventions
 
@@ -72,7 +83,8 @@ There is one setting, `tolerance` (default 1e-6). A torus is converged when the 
 | `xtori/propagative.py` | `propagative` |
 | `xtori/invariant.py` | `invariant`: groups of tori (two angles, x axis, y axis), their start, the lost tori again from a converged neighbour, larger bands; `validate` |
 | `xtori/solve.py`, `newton_step.py`, `fourier.py` | the frame Newton: map calls, one step, Fourier operations |
-| `xtori/resonances.py` | resonance lines from the spectra of invariant tori |
+| `xtori/resonances.py` | resonance lines from the spectra of invariant tori, and those on which the failed tori concentrate |
+| `xtori/plots.py` | `resonance_map` |
 | `xtori/tori.py` | the result objects, save / load |
 
 ## Tests
@@ -87,3 +99,4 @@ There is one setting, `tolerance` (default 1e-6). A torus is converged when the 
   - one tolerance (1e-6, 1e-9, 1e-13) for tori from actions and through points;
   - tori that need a larger band;
   - several parts against one.
+- `test_resonances.py`, on tori made by hand: the line that drives the tori and the line of the failures are found, and no other one.

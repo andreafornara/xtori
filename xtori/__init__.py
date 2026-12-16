@@ -6,6 +6,7 @@
     xtori.invariant(line, J=..., at=None)                  invariant tori of the one-turn map at `at` (frame Newton)
     xtori.validate(the_map, tori)                          their invariance error on 1.5 times the angles
     xtori.resonances(tori)                                 the resonance lines that drive invariant tori
+    xtori.resonance_map(tori)                              the figure of the tori and of these lines
     xtori.load(path)                                       a result saved with tori.save(path)
 
 The tori are placed by their actions J (in beam sigmas) or by physical points (x, px, y, py). CPU by default; pass an
@@ -16,5 +17,6 @@ os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')        # GPUs numbered 
 from .propagative import propagative
 from .invariant import invariant, validate
 from .resonances import resonances
+from .plots import resonance_map
 from .maps import build_map, gpu_context
 from .tori import PropagativeTori, InvariantTori, load

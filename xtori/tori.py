@@ -124,11 +124,23 @@ class InvariantTori(Tori):
         point, miss  the points (physical, at `at`) the tori pass through at theta = 0, and the distance of K(0) from
                      them [sigma]
         angles       angles per plane of the grid of each torus, 3 B + 1
+        r            (tori, 2) the amplitudes sqrt(2 J)
 
     The tori solved on a larger band keep it: blocks = [(tori, c), ...], one block per band. spectrum(k) is the
     spectrum of torus k on its own band; c (cx, cy) puts all of them on the largest band, made when first used (with
     many tori and one large band that is a lot of memory)."""
     kind = 'invariant'
+
+    @property
+    def r(self):
+        """The amplitudes sqrt(2 J): (tori, 2). The actions of a torus through a point are only known when it is
+        converged; the others take the amplitudes of their point (those of the circle through it)."""
+        r = np.sqrt(2*np.maximum(self.J, 0))
+        if self.point is not None:
+            x, px, y, py = np.linalg.solve(self.W, (self.point-self.co).T/self.scale)
+            circle = np.stack([np.hypot(x, px), np.hypot(y, py)], axis=1)
+            r = np.where(self.converged[:, None], r, circle)
+        return r
 
     @cached_property
     def band(self):

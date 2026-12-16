@@ -42,3 +42,10 @@ for tori, name in ((circles, 'propagative, one turn'), (diagonal, 'invariant')):
 ax.set(xlabel='r_x = r_y [sigma]', ylabel='largest nonlinear harmonic / linear', title='HL-LHC b1, octupoles off')
 ax.legend()
 fig.savefig('lhc.png', dpi=130)
+
+# %% Study 4: the resonance map, 400 tori up to 6 sigma on 20 rays
+r, angle = np.meshgrid(6*np.arange(1, 21)/20, np.radians(90*(np.arange(20)+.5)/20))
+J = np.stack([(r*np.cos(angle)).ravel()**2/2, (r*np.sin(angle)).ravel()**2/2], axis=1)
+tori = xtori.invariant(lhc, J=J, tolerance=1e-6)
+ax = xtori.resonance_map(tori, size=20)
+ax.figure.savefig('lhc_resonances.png', dpi=130)
